@@ -6,7 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"strings"
+	"sync"
 	"time"
 )
 
@@ -34,25 +34,25 @@ type cacheRecord[T any] struct {
 	Data  *T        `json:"data"`
 }
 
-// Each dataset has one slot. A read waiting for a concurrent fetch can honor its own deadline.
+// The gate coalesces fetches. A separate lock protects the snapshot so a waiter
+// can reuse it when its own deadline expires during another caller's fetch.
 type cacheSlot[T any] struct {
-	gate      chan struct{}
-	path      string
-	now       func() time.Time
-	loaded    bool
-	record    cacheRecord[T]
-	freshOnly bool
-	// QR slots belong to exactly one account and generation. The session lock
-	// guards their records against logout while the gate serializes fetches.
-	session *qrSession
-
+	gate       chan struct{}
+	mu         sync.Mutex
+	path       string
+	now        func() time.Time
+	loaded     bool
+	record     cacheRecord[T]
+	staleLimit time.Duration
+	mergeStale func(current, previous *T) *T
+	isFresh    func(*T) bool
 	retryScope string
 	retryAt    time.Time
 	failedRead reading[T]
 }
 
-func newSlot[T any](dir, name string, now func() time.Time, session *qrSession) *cacheSlot[T] {
-	s := &cacheSlot[T]{gate: make(chan struct{}, 1), now: now, session: session}
+func newSlot[T any](dir, name string, now func() time.Time) *cacheSlot[T] {
+	s := &cacheSlot[T]{gate: make(chan struct{}, 1), now: now, staleLimit: maxStaleAge}
 	if dir != "" {
 		s.path = filepath.Join(dir, name+".json")
 	}
@@ -64,57 +64,79 @@ func (s *cacheSlot[T]) read(ctx context.Context, scope string, ttl time.Duration
 	case s.gate <- struct{}{}:
 		defer func() { <-s.gate }()
 	case <-ctx.Done():
-		return reading[T]{Issue: sanitizeError(ctx.Err())}
+		return s.interruptedRead(scope, sanitizeError(ctx.Err()))
 	}
 	out, ready := s.cached(scope, ttl, refresh)
 	if ready {
 		return out
 	}
 	if ctx.Err() != nil {
-		return reading[T]{Issue: sanitizeError(ctx.Err())}
+		return s.interruptedRead(scope, sanitizeError(ctx.Err()))
 	}
 	data, issue := fetch(ctx)
 	return s.update(scope, data, issue)
 }
 
-func (s *cacheSlot[T]) cached(scope string, ttl time.Duration, refresh bool) (reading[T], bool) {
-	if s.session != nil {
-		s.session.auth.mu.Lock()
-		defer s.session.auth.mu.Unlock()
-		if !s.ownsScopeLocked(scope) {
-			return reading[T]{Issue: problemCanceled}, true
-		}
-	}
+func (s *cacheSlot[T]) loadRecordLocked() {
 	if !s.loaded {
-		s.loaded = true
 		s.record = readRecord[T](s.path)
+		s.loaded = true
 	}
+}
+
+func (s *cacheSlot[T]) cached(scope string, ttl time.Duration, refresh bool) (reading[T], bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.loadRecordLocked()
 	now := s.now()
 	age := now.Sub(s.record.At)
 	hasData := s.record.Scope == scope && s.record.Data != nil && age >= 0
 	if !refresh {
 		if s.retryScope == scope && !s.retryAt.IsZero() {
 			if now.Before(s.retryAt) {
-				if s.failedRead.Stale && age > maxStaleAge {
-					return reading[T]{Issue: s.failedRead.Issue}, true
+				if s.failedRead.Issue.temporary() {
+					return s.withStaleLocked(scope, s.failedRead), true
 				}
 				return s.failedRead, true
 			}
-		} else if hasData && age < ttl {
+		} else if hasData && age < ttl && (s.isFresh == nil || s.isFresh(s.record.Data)) {
 			return reading[T]{Data: s.record.Data, At: s.record.At}, true
 		}
 	}
 	return reading[T]{}, false
 }
 
-func (s *cacheSlot[T]) update(scope string, data *T, issue problem) reading[T] {
-	if s.session != nil {
-		s.session.auth.mu.Lock()
-		defer s.session.auth.mu.Unlock()
-		if !s.ownsScopeLocked(scope) {
-			return reading[T]{Issue: problemCanceled}
+func (s *cacheSlot[T]) interruptedRead(scope string, issue problem) reading[T] {
+	if !issue.temporary() || s.staleLimit <= 0 {
+		return reading[T]{Issue: issue}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.loadRecordLocked()
+	return s.withStaleLocked(scope, reading[T]{Issue: issue})
+}
+
+func (s *cacheSlot[T]) withStaleLocked(scope string, out reading[T]) reading[T] {
+	age := s.now().Sub(s.record.At)
+	if s.staleLimit <= 0 || s.record.Scope != scope || s.record.Data == nil || age < 0 || age > s.staleLimit {
+		return out
+	}
+	snapshot := s.record.Data
+	if out.Data != nil {
+		if s.mergeStale == nil {
+			return out
+		}
+		snapshot = s.mergeStale(out.Data, snapshot)
+		if snapshot == nil {
+			return out
 		}
 	}
+	return reading[T]{Data: snapshot, Issue: out.Issue, Stale: true, At: s.record.At}
+}
+
+func (s *cacheSlot[T]) update(scope string, data *T, issue problem) reading[T] {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if issue == "" && data != nil {
 		s.record = cacheRecord[T]{Scope: scope, At: s.now(), Data: data}
 		s.retryAt, s.failedRead = time.Time{}, reading[T]{}
@@ -129,24 +151,18 @@ func (s *cacheSlot[T]) update(scope string, data *T, issue problem) reading[T] {
 	}
 
 	out := reading[T]{Data: data, Issue: issue}
-	if issue.temporary() && !s.freshOnly {
-		if age := s.now().Sub(s.record.At); s.record.Scope == scope && s.record.Data != nil && age >= 0 && age <= maxStaleAge {
-			out = reading[T]{Data: s.record.Data, Issue: issue, Stale: true, At: s.record.At}
-		}
-	} else if s.record.Scope == scope || issue == problemWishlist {
+	s.retryScope, s.retryAt, s.failedRead = scope, s.now().Add(retryDelay), out
+	if issue.temporary() {
+		return s.withStaleLocked(scope, out)
+	}
+	if s.record.Scope == scope || issue == problemWishlist {
 		// Discard hidden or invalid data. Wishlist visibility applies across languages.
 		s.record = cacheRecord[T]{}
 		if s.path != "" {
 			_ = os.Remove(s.path)
 		}
 	}
-	s.retryScope, s.retryAt, s.failedRead = scope, s.now().Add(retryDelay), out
 	return out
-}
-
-func (s *cacheSlot[T]) clear() {
-	s.record, s.failedRead = cacheRecord[T]{}, reading[T]{}
-	s.retryScope, s.retryAt = "", time.Time{}
 }
 
 // peek reads an already observed value without modifying cache state or waiting
@@ -158,13 +174,8 @@ func (s *cacheSlot[T]) peek(scope string, maxAge time.Duration) *T {
 	default:
 		return nil
 	}
-	if s.session != nil {
-		s.session.auth.mu.Lock()
-		defer s.session.auth.mu.Unlock()
-		if !s.ownsScopeLocked(scope) {
-			return nil
-		}
-	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	record := s.record
 	if !s.loaded {
 		record = readRecord[T](s.path)
@@ -174,11 +185,6 @@ func (s *cacheSlot[T]) peek(scope string, maxAge time.Duration) *T {
 		return record.Data
 	}
 	return nil
-}
-
-func (s *cacheSlot[T]) ownsScopeLocked(scope string) bool {
-	id, _, _ := strings.Cut(scope, "/") // Wishlist scopes also include country and language.
-	return s.session.currentLocked() && s.session.reads.config.AuthMode == modeQR && s.session.tokens.secret.SteamID == id
 }
 
 func readRecord[T any](path string) cacheRecord[T] {
