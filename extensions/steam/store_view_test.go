@@ -33,7 +33,7 @@ func startTimedPublicSteamHost(t *testing.T, f *fakeSteam, now func() time.Time,
 	if dir != "" {
 		t.Setenv("PERSONA_EXTENSION_DATA_DIR", dir)
 	}
-	return exttest.StartWith(t, manifest, exttest.Serve(t, program(f.http, now)), func(p *wire.InitializeParams) {
+	return exttest.StartWith(t, manifest, serveSteam(t, &app{}, f.http, now), func(p *wire.InitializeParams) {
 		p.Config = json.RawMessage(cfg)
 		p.Hub.Locale = "en-US"
 	})
@@ -86,14 +86,14 @@ func TestPublicStoreHomeAndSetupSubViewBilingual(t *testing.T) {
 			if len(home.Sections) != 3 {
 				t.Fatalf("landing sections = %d, want 3", len(home.Sections))
 			}
-			if len(home.Sections[0].Items) != 4 {
-				t.Fatalf("connect card items = %d, want 4 (header + open settings + setup + refresh)", len(home.Sections[0].Items))
+			if len(home.Sections[0].Items) != 5 {
+				t.Fatalf("connect card items = %d, want 5 (header + open settings + setup + storage + refresh)", len(home.Sections[0].Items))
 			}
 			if home.Search == nil || home.Search.Action.ID != "search" {
 				t.Fatalf("missing Store search bar: %+v", home.Search)
 			}
-			if !hasActionButton(home, openSettingsAction) || !hasActionButton(home, setupGuideAction) || !hasActionButton(home, "refresh") {
-				t.Fatal("connect card missing Open Settings, Setup steps, or Refresh button")
+			if !hasActionButton(home, openSettingsAction) || !hasActionButton(home, setupGuideAction) || !hasActionButton(home, storageAction) || !hasActionButton(home, "refresh") {
+				t.Fatal("connect card missing Open Settings, Setup steps, Storage & cache, or Refresh button")
 			}
 			homeRaw, _ := json.Marshal(home)
 			contains(t, string(homeRaw), tc.connectTitle, tc.settingsPath, tc.openSettings, tc.setupBtn, tc.specialsSec, tc.topSellers, "Synthetic Adventure", "-40%", "$3.99", "Zeta Rally", "$6.99")
@@ -310,7 +310,7 @@ func TestPublicStoreHighlightsCacheCappingAndGracefulDegradation(t *testing.T) {
 			t.Fatal("bundle entry should not appear in highlights")
 		}
 
-		// Second load within TTL (10 min < 20 min) serves from cache.
+		// A second load inside the one-hour TTL serves from cache.
 		advance(10 * time.Minute)
 		v2 := viewAnswer(t, h, nav)
 		checkPublicStoreView(t, v2)
@@ -319,15 +319,20 @@ func TestPublicStoreHighlightsCacheCappingAndGracefulDegradation(t *testing.T) {
 		}
 
 		// After TTL expires, Steam outage serves labeled stale cache cleanly.
-		advance(15 * time.Minute)
+		advance(time.Hour)
 		f.reply(featuredCategoriesPath, http.StatusServiceUnavailable, "down")
 		v3 := viewAnswer(t, h, nav)
 		checkPublicStoreView(t, v3)
+		raw3, _ := json.Marshal(v3)
+		contains(t, string(raw3), "Special Game 00", english.stale)
+		waitForCache(t, func() bool {
+			v := viewAnswer(t, h, nav)
+			raw, _ := json.Marshal(v)
+			return strings.Contains(string(raw), english.message(problemNetwork, true))
+		})
 		if f.hit(featuredCategoriesPath) != 2 {
 			t.Fatalf("hits after TTL expiry = %d, want 2", f.hit(featuredCategoriesPath))
 		}
-		raw3, _ := json.Marshal(v3)
-		contains(t, string(raw3), "Special Game 00", english.stale)
 	})
 
 	t.Run("cold failure degrades gracefully without breaking Connect Card or Search", func(t *testing.T) {
@@ -504,7 +509,7 @@ func TestPublicStoreGameDetailAndLocalPriceTargetsBilingual(t *testing.T) {
 func TestPublicStoreServiceConcurrentRaceClean(t *testing.T) {
 	f := newFakeSteam(t, time.Second)
 	f.reply(appDetailsPath, http.StatusOK, fmt.Sprintf(`{%q:{"success":true,"data":{"steam_appid":%d,"name":"Synthetic Adventure","short_description":"Race test"}}}`, appIDText(firstApp), firstApp))
-	svc := newPublicStoreService(f.http, time.Now)
+	svc := newPublicStoreService(f.http, cacheEnv{now: time.Now})
 
 	var wg sync.WaitGroup
 	for range 8 {

@@ -1,5 +1,183 @@
 # enkeep-memory changelog
 
+## 0.6.2
+
+- **One correction counts as one violation.** A correction the extraction split into several L0 entries (a work
+  and a life copy of the same message) was counted once per entry, so a rule could read 3 violations on 2 days and
+  reach `[硬]` on 2 real ones, and one correction inside 14 days could count as 2. Violations are now identified by
+  `(day, normalized quote)` (by ID when the quote is empty): recording, merging rules, the 14-day window, the `[硬]`
+  criterion and the exported violation count all count each one once, while different corrections on the same day
+  still count separately. Ledgers stored before this read right as they are, and `migrate-v06` rewrites their
+  duplicate events and counts (`violation_duplicates_dropped` in its report).
+- **Offline evaluator day slices without hindsight.** `collab-run` and `people-delivery` slice the ledger and state
+  before each incident day; four leaks are closed: a rule first seen after the day no longer enters through an
+  older supporting L0 entry (and its `first_seen` is never rewritten), undated scene types and the promotion basis
+  are recounted from the sliced state, an evidence_auto promotion confirmed after the day is proposed on that day,
+  and a violation after the day no longer counts through a bare L0 ID older than the day. Production code paths are
+  unchanged by this part.
+
+## 0.6.1
+
+- **A model portrait is never downgraded.** Start-up, a hot swap and every snapshot's deterministic light refresh
+  rebuilt `portrait.json` and, once its basis hash no longer matched the stored one (as after an upgrade or a ledger
+  change), saved the deterministic build over the model-polished portrait, losing its confirmed claims, anti-misread
+  guardrails and `bio_overview`. A deterministic result (light refresh, forced refresh, or a skipped or failed model
+  pass) is now merged into an existing `mode=model` portrait instead: it keeps `mode=model`, the model's overview and
+  summaries and every confirmed claim and guardrail the owner has not rejected since, adds what the build found new,
+  and keeps the model's basis hash so the next model refresh still polishes again. A second refresh on the same basis
+  writes nothing. Start-up only seeds a portrait when `portrait.json` is missing, and an unreadable `portrait.json` is
+  left as it is rather than overwritten.
+- **`enkeep-memory portrait-refresh -state <copy>`.** Runs the start-up portrait steps offline with no model call
+  (`-times 2` for a second hot swap) and prints mode and counts before and after, for checking a data copy.
+- **Recency window for the cumulative `[硬]` criterion.** Violation escalation to `[硬]` still fires on 2 violations
+  within 14 days; the cumulative criterion (3 violations across 2 days) now also needs the latest violation on or
+  before the evaluation day to be at most 60 days old, so a rule that has stayed quiet for longer keeps its plain
+  active status. The online accounting path, the promotion engine (and so `migrate-v06` and the shadow manifest),
+  the ledger page and the offline evaluator's day slices share the one criterion, and violations after the
+  evaluation day never count toward its recency.
+- Includes the 0.6.0 PR-5 to PR-7 fixes (people delivery reads every page, collab recall over the hub's complete
+  read, `-promote-mode` for offline exports, Band 0 ledger rules on memory.entries).
+
+## 0.6.0
+
+- **Unified v0.6 memory architecture (PR-0 to PR-4).** Forward-compatible types and offline memory tiers,
+  the 11-07 tiered promotion engine with unified idempotent backfill, portrait lineage dedup with shared
+  rejection tombstones and read-only derived aliases, the elastic standing allocator with the managed-rulebook
+  dedup gate, and ExitTrace lineage penetration.
+- **`standing_auto_promote` shadow switch (default `shadow`).** In shadow mode automatic standing promotion,
+  automatic `[硬]` escalation and new Band 0 hot-slot rules are recorded in the shadow promotion manifest only;
+  `active` lets rules that pass every safety gate take effect. `ENKEEP_STANDING_AUTO_PROMOTE` overrides the setting; a
+  settings change applies at once and drops the cached resident extras. In shadow mode an automatic rule no longer
+  reaches Band 0 through its 14-day violation count alone.
+- **`enkeep-memory migrate-v06`.** `-dry` (optionally keeping the migrated copy in `-out-dir`), `-apply` (atomic,
+  idempotent: a second run writes nothing) and `-rollback`, which reverts to 0.5.4 semantics without losing data:
+  it strips every v0.6-only field, reverts automatic promotions by `PromotionBasis.Method` and
+  `violation_promoted` escalations, keeps legacy `memory_class = ops_runbook` for `env_procedure` /
+  `workflow_policy`, and keeps every entry, event, user edit and lineage tombstone written after the migration.
+  `-dry` and `-apply` export the shadow promotion manifest with the Stage A summary.
+- **Ledger page.** Each rule shows its promotion basis (ISO weeks, scene types, non-S6 quotes, source);
+  user/seed `[硬]` and `[硬·再犯升格]` (`violation_promoted`) get distinct badges, the latter with a one-tap
+  step-down; the ledger and health pages show the shadow mode state and how many rules wait in the shadow manifest.
+- **Rulebook write policies.** The `enkeep` connector declares `write_policies` for `enkeep_rule_upsert`,
+  `enkeep_rule_import` and `enkeep_rule_retire` (`reversible`, `resource_arg: "rulebook"`, `ledger: "rulebook"`),
+  so the hub runs a rulebook writer's call without a phone card. Hubs read manifests strictly, so the minimum hub
+  build moves to one that knows `write_policies`.
+- **One `[硬]` tier per pass.** Automatic `[硬]` escalation applies only to rules that were already active when the
+  promotion pass began; a rule Scheme A promotes to standing in the same pass is listed in the shadow manifest as
+  blocked (`promoted_to_standing_this_pass`) and may escalate on a later pass. Shadow and active modes now list the
+  same `[硬]` escalations.
+- **`hardeval people-delivery` follows the hub's recall path.** The people delivery check reads every
+  `memory.entries` page (as the hub's complete read does) and ranks decisions_query recall the hub's way, instead of
+  matching against page 1 only, where objective `person:fact:<id>` items ranked below page 1 were never found.
+- **`hardeval collab-run` decisions-query-sim arm follows the hub's recall path too.** The arm recalls over the hub's
+  complete read of `memory.entries` with the hub's ranking and 3,072 B text budget instead of matching page 1; the
+  complete read is built once per budget and day and reused across that day's incidents and repeats. The `none`,
+  `resident` and `scatter` arms are unchanged.
+- **Offline exports follow the configured promotion policy.** `hardeval collab-run`, `hardeval people-delivery` and
+  `review-bundle` take `-promote-mode shadow|active` (default `ENKEEP_STANDING_AUTO_PROMOTE`, else `shadow`) and
+  project the ledger with the day's state the way the resident exit does, instead of always using shadow without
+  state, which hid Scheme A standing and Band 0 `[热]` rules in active mode. Time-sliced evaluations drop hydrated
+  and observed weeks at or after the cutoff. Portrait builds also pass the state to the ledger projection.
+- **Band 0 `[热]` ledger rules reach `memory.entries`.** A proposed rule the resident compiler admits to the hot
+  slot (active mode only) is now marked standing on the page the hub reads; before, only active and hard ledger
+  rules could be, so a hot-slot correction was compiled but never delivered.
+
+## 0.5.4
+
+- **Managed rulebook batch job queue and single-call bulk import tool (zero new hub permissions).**
+  - Added an extension-local managed rulebook batch job queue (`<dataDir>/rulebook-jobs/{pending,done,failed}`)
+    scanned on startup and every 5 seconds (ignoring hidden/`.tmp` files, rejecting symlinks and payloads over
+    2 MiB, and writing `0600` `<job-id>.result.json` reports atomically). Supports single-op and sequential
+    `ops[]` jobs (`import`, `upsert`, `retire`, `list`, `render`) through the full rulebook curation engine and
+    Hub `assistant.entries.write` / `withdraw` RPCs, resolving the main conversation via `assistant.conversations`
+    when `caller_session` is omitted for rulebooks authorizing role `"main"`.
+  - Added single-call batch write action `enkeep_rule_import` (up to 200 rules per call, deterministic Tier 1+2
+    by default, with pre-card credential validation and `dry_run` preview) to eliminate per-rule confirmation
+    fatigue during bulk rulebook imports.
+
+## 0.5.3
+
+- **Managed rulebook curation, Hub SDK alignment, and interactive App UI.**
+  - Synced `sdk/go/` from upstream `nwverse/persona@77592e9cd2` (managed rulebook RPC schemas
+    `assistant.rulebooks.list`, `assistant.entries.write`, `assistant.entries.withdraw`, narrow scope
+    `assistant.entries.write`, and `UIParams.owner_ui_token`) and declared `assistant.entries.write` in
+    `persona-extension.json`.
+  - Added stateless Hub-backed rulebook curation (`internal/rulebook`, `internal/hubapi/ledger_write.go`) with
+    pre-write credential interception, three-tier deduplication and conflict detection, hard line/byte budget
+    enforcement without silent truncation, deterministic Markdown rendering, `event.assistant.entries.changed`
+    cache invalidation, and `rulebook:*` exclusion during daily personal-memory extraction.
+  - Added write actions `enkeep_rule_upsert` and `enkeep_rule_retire` (forwarding `connector.actions.do`'s
+    hub-authenticated `conversation_id` as `caller_session`), read-only `agent_tools` `enkeep_rule_list` and
+    `enkeep_rulebook_render`, and generic batch import subcommand `enkeep-memory rulebook-import` (`-dry` / `-apply`).
+  - Added `persona-view` rulebook management pages (overview, multi-rulebook switcher, grouped active list with
+    line/byte budget bars, create/edit/retire/restore actions forwarding `UIParams.owner_ui_token`, Markdown
+    preview, and archived supersede history chains) while keeping the 5-tab bar invariant and graceful degradation
+    on hubs without the new RPCs or grant.
+- **Resilient weekly `ledger.Map` batching and truncation recovery.**
+  - Tuned `ledger.Map` defaults (`defaultMapBatchSize=15`, `defaultMapMaxTokens=12000`) and added adaptive binary
+    batch splitting with deterministic single-entry (`AccountFromEntryWith`) and compact-only fallbacks on
+    unreadable/truncated JSON replies—preventing infinite `S12b_ledger_map` retry loops while preserving T0
+    `UserEdited` locks, idempotency, refusal handling, and strict propagation of context cancellation and transport
+    errors.
+
+## 0.5.2
+
+- **O(1)-RAM storage, event-log rotation, and hot/cold state tiering.**
+  - Upgraded `events.jsonl` to `EventPatch` delta records (`v: 2`) with buffered streaming appends, automatic 16 MiB
+    gzip archival into `events-archive/` (with 12-month / 256 MiB retention pruning), and O(line) streaming `Replay`
+    and `RewriteEvents` so `Forget` and recovery never read full event logs into memory.
+  - Replaced whole-buffer `state.json` serialization and full `State.Clone()` snapshots with streaming `json.Encoder`
+    atomic saves and Copy-on-Write read projections (`ReadProjection` + `MutateEntry`) while keeping on-disk JSON
+    format 100% compatible.
+  - Added `enkeep-memory compact-state` (with `-dry-run`, `-as-of`, and atomic reversible backup) to separate hot
+    `state.json` from on-demand `done-index.jsonl` and cold `archive/` segments (`digests`, `rejections`, `digs`,
+    `run-reports`, `proposals`, `items`, `entries-cold.jsonl`, and legacy v3 memory backups) with full `Forget`
+    scrubbing across all cold archives.
+  - Added process-level Go memory guardrails (`GOMEMLIMIT` + `GOGC=50`, cgroup-aware soft limits, and cooldown-throttled
+    coarse-grained memory reclamation).
+- **12-stage checkpointed weekly engine, lock decoupling, and concurrency optimizations.**
+  - Replaced the single-shot locked weekly pass with a 12-stage + batch checkpoint state machine
+    (`weekly-checkpoint.json`, `S01_items_age` through `S12_synth_post_weekly` including `S12a_synth`,
+    `S12b_ledger_map`, and `S12c_portrait_refresh`). Each stage/batch commits atomically in order
+    (`FlushEvents` → streaming `Save state.json` → `weekly-checkpoint.json`), resuming exact remaining stages and
+    batches after any crash or restart—including the `S11`→`S12` boundary so `portrait.Refresh` is never skipped.
+  - Introduced a dedicated background write mutex (`runMu`) to strictly serialize background passes (`RunDaily`,
+    `RunWeekly`, `RunFast`, `RunSynth`, `Forget`, `Revalidate`) while releasing the store lock across all HTTP model
+    calls and KB RPCs so foreground UI, `memory.entries`, and explicit tools stay responsive. Merged redundant full
+    `settleAll` scans into targeted `settleSubset` updates.
+  - Accelerated weekly bottlenecks: `mergeClasses` excludes `Dormant` classes, skips unchanged groups via deterministic
+    `State.MergeGroupSigs` SHA-256 signatures, and executes with `<= 4` workers (checkpointing every 5 batches);
+    `reviewImpact` runs with `<= 4` workers (checkpointing every 10 batches); `reconcile` deduplicates `Done` refs,
+    skips non-KB prefixes, queries `kb.get` with 4-way concurrency while strictly protecting memory against transient
+    RPC/timeout errors, and invokes a single streaming `forget`; `autoApply` retains per-proposal WAL durability while
+    batching `state.json` saves every 10 proposals; `kb.forgotten` bursts coalesce over a 5-second debounce window.
+- **Operational pause controls and runtime observability (zero new permissions).**
+  - Relaxed `daily_at` and `weekly_at` regexes to accept `""` (disable automatic scheduling) and added
+    `pause_background` (default `false`) to pause all automatic background scheduling and cleanly checkpoint-pause
+    running passes at the next safe batch boundary while keeping `memory.entries`, UI, manual actions, and explicit
+    on-demand tools 100% available.
+  - Added process memory (`VmRSS`, `VmHWM`, `VmSwap`, `HeapAlloc`, `HeapInuse`, `GOMEMLIMIT`/`GOGC`), hot/cold file
+    size metrics, threshold alerts (`events > 32/64 MiB`, `state > 110/150 MiB`, `VmRSS > 85% softLimit`), weekly
+    checkpoint progress, and pause banners to `enkeep-memory-health`, `enkeep_rerun_status`, and structured per-stage
+    / 5-minute heartbeat logs.
+
+## 0.4.3
+
+- **The hub reads the memory again.** `memory.entries` answers the hub only what it uses: the standing set and the
+  active entries (candidate and dormant ones are dropped by the hub anyway), at most 25,000, cut in the page order past
+  that. With 50,192 entries the pool needed 251 pages of 200; the hub reads at most 250 and threw the whole read away,
+  so no entry of this extension reached a conversation's standing memory or a recall. The standing set, its order and
+  every answered entry are unchanged; `enkeep_rerun_status` reports how many entries were left out and why.
+
+## 0.4.2
+
+- **Faster `memory.entries` paging.** The sorted page pool and its counts are cached per published state snapshot and
+  warmed in the background after each publish, so later pages no longer rescan, re-rank and re-sort the whole store;
+  quotes are formatted only for the entries on the returned page. Cheap eligibility checks now run before the
+  hot-slot and ops-runbook regexes, the cold-start path is skipped once profile, principle and contract sections are
+  all present, and the fast pass saves `state.json` only when something changed. Output, ordering and memory
+  semantics are unchanged.
+
 ## 0.4.1
 
 - **Profile isolation.** Sensitive `profile:cat:*` sections hold only the user's own records; people-facet records stay

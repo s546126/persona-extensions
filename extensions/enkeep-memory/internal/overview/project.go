@@ -51,8 +51,8 @@ type evid struct {
 
 // isUserQuote reports whether ev carries a usable quote by the user themselves (never reported speech, another person,
 // or an assistant/bot turn). Unresolved Who ("") is accepted for legacy/test fixtures unless Role marks it non-user.
-func isUserQuote(ev entry.Evidence) bool {
-	if strings.TrimSpace(ev.Quote) == "" || ev.Reported {
+func isUserQuote(st *store.State, ev entry.Evidence) bool {
+	if strings.TrimSpace(st.QuoteOf(ev)) == "" || ev.Reported {
 		return false
 	}
 	if ev.Who != "" && ev.Who != entry.WhoSelf {
@@ -70,7 +70,7 @@ var contractHardCue = regexp.MustCompile(`以后(都|一律|别|不要|不许)|�
 
 // properNounShellRe catches concrete single-incident hardware/software/external-product proper nouns that should
 // not leak into de-shelled universal principles or universal collaboration contracts (v0.4.0 §1.4).
-var properNounShellRe = regexp.MustCompile(`(?i)\b(owc|thunderbolt|sonoma|sequoia|ventura|whoop|feishu[-_]cli|discord|slack|telegram|whatsapp|notion|linear|jira|github\s+actions|docker\s+hub|homebrew)\b`)
+var properNounShellRe = regexp.MustCompile(`(?i)\b(thunderbolt|sonoma|sequoia|ventura|feishu[-_]cli|discord|slack|telegram|whatsapp|notion|linear|jira|github\s+actions|docker\s+hub|homebrew)\b`)
 
 // hasProperNounOrOps reports whether any of texts names a concrete host, tool, CLI command, API, repository,
 // platform-specific workflow mechanism, or single-incident hardware/software shell (v0.4.0 §1.3/§1.4).
@@ -181,8 +181,8 @@ func evidenceOf(st *store.State, e *entry.Entry, cutoff string) []evid {
 			if ev.Day == "" || cutoff != "" && ev.Day >= cutoff {
 				continue
 			}
-			q := strings.TrimSpace(ev.Quote)
-			uq := isUserQuote(ev)
+			q := strings.TrimSpace(st.QuoteOf(ev))
+			uq := isUserQuote(st, ev)
 			qk := ""
 			if uq {
 				qk = norm.Q(q)
@@ -334,7 +334,7 @@ func contractHard(st *store.State, ids []string, cutoff string) (hard bool, viol
 			}
 			if isCorr {
 				corrDays[ev.Day] = true
-				if contractHardCue.MatchString(ev.Quote) {
+				if contractHardCue.MatchString(st.QuoteOf(ev)) {
 					cueHits++
 				}
 			}

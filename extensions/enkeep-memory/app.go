@@ -10,16 +10,25 @@ import (
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/sources"
 	"log"
 	"os"
+	"path/filepath"
 	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/curate"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/kbsrc"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/ledger"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/memguard"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/model"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/norm"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/overview"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/portrait"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/profile"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/recall"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/rulebook"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/schema"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 	"github.com/nwverse/persona/sdk/go/ext"
@@ -27,35 +36,90 @@ import (
 )
 
 type app struct {
-	mu            sync.Mutex
-	c             *curate.Curator
-	hub           *ext.Hub
-	running       string // the run in progress, if any
-	lastErr       string
-	paused        []string     // a.tried keys of passes that found the model unavailable: tried again after the pause
-	tried         []string     // days a daily run started since this process did
-	member        bool         // a member hub of a group: the curator runs only on the centre
-	changed       int          // kb.changed events since start
-	dataDir       string       // the extension's data directory (trials leave their report there)
-	lastTrial     string       // the last trial's summary (dryrun_hub.go)
-	source        kbsrc.Source // tests can inject a source before init; production uses the hub
-	hubAPI        hubapi.Hub   // the hub beyond the knowledge base: the assistant's runtime, the weekly report's notify
-	hubLoc        *time.Location
-	rt            string // the assistant's runtime, cached (page_v4.go)
-	rtAt          time.Time
-	exitDir       string              // where the exit files are when not in the store's directory (the page subcommand)
-	route         *model.Route        // the model route; nil: every call on the purpose's model (model_route "purpose")
-	recalls       *store.RecallLog    // the old enkeep_recall's counts (recall.json, up to 0.2.0-beta.43), with their own lock
-	marksMu       sync.Mutex          // the queued marks' file (marks.go)
-	rerunsMu      sync.Mutex          // the queued reruns' file (rerun_queue.go)
-	done          []doneWrite         // the last actions.do answers by request id (tools.go doOnce)
-	ov            *overview.Holder    // the periodic overview's state (overview_app.go); nil: off
-	lastFast      time.Time           // the correction fast path's last look (curate.RunFast)
-	readOnly      bool                // the page subcommand draws views without changing state
-	pendingShown  map[string]struct{} // proposal ids displayed while the store lock was busy
-	flushingShown bool                // one background worker is waiting to flush pendingShown
-	shownWG       sync.WaitGroup      // tracks any active flushPendingShown worker
+	mu                     sync.Mutex
+	c                      *curate.Curator
+	hub                    *ext.Hub
+	running                string // the run in progress, if any
+	lastErr                string
+	paused                 []string     // a.tried keys of passes that found the model unavailable: tried again after the pause
+	tried                  []string     // days a daily run started since this process did
+	member                 bool         // a member hub of a group: the curator runs only on the centre
+	changed                int          // kb.changed events since start
+	dataDir                string       // the extension's data directory (trials leave their report there)
+	lastTrial              string       // the last trial's summary (dryrun_hub.go)
+	source                 kbsrc.Source // tests can inject a source before init; production uses the hub
+	hubAPI                 hubapi.Hub   // the hub beyond the knowledge base: the assistant's runtime, the weekly report's notify
+	hubLoc                 *time.Location
+	rt                     string // the assistant's runtime, cached (page_v4.go)
+	rtAt                   time.Time
+	exitDir                string              // where the exit files are when not in the store's directory (the page subcommand)
+	route                  *model.Route        // the model route; nil: every call on the purpose's model (model_route "purpose")
+	recalls                *store.RecallLog    // the old enkeep_recall's counts (recall.json, up to 0.2.0-beta.43), with their own lock
+	marksMu                sync.Mutex          // the queued marks' file (marks.go)
+	rerunsMu               sync.Mutex          // the queued reruns' file (rerun_queue.go)
+	done                   []doneWrite         // the last actions.do answers by request id (tools.go doOnce)
+	ov                     *overview.Holder    // the periodic overview's state (overview_app.go); nil: off
+	led                    *ledger.Holder      // v0.5 rule & anti-misread guardrail ledger (ledger-state.json); nil: off
+	portraitMu             sync.RWMutex        // protects portraitSnap
+	portraitSnap           *portrait.Portrait  // cached portrait.json snapshot for lock-free UI & memory.entries reads
+	memCacheMu             sync.RWMutex        // protects snapshot-keyed PersonPortraits, extras, and ExitTrace caches
+	memCache               memorySourceCache   // immutable snapshot-keyed cache (memory_source.go)
+	lastFast               time.Time           // the correction fast path's last look (curate.RunFast)
+	readOnly               bool                // the page subcommand draws views without changing state
+	pendingShown           map[string]struct{} // proposal ids displayed while the store lock was busy
+	flushingShown          bool                // one background worker is waiting to flush pendingShown
+	shownWG                sync.WaitGroup      // tracks any active flushPendingShown worker
+	pendingDirtyRecordings map[string]string   // recording id -> reason queued while the store lock was busy
+	flushingDirty          bool                // one background worker is waiting to flush pendingDirtyRecordings
+	dirtyWG                sync.WaitGroup      // tracks any active flushPendingDirtyRecordings worker
+	forgetMu               sync.Mutex          // protects kb.forgotten debounce coalescing queue & timer
+	pendingForget          map[string]struct{} // forgotten sources coalesced during debounce window
+	forgetTimer            *time.Timer         // debounce timer for kb.forgotten batching
+	forgetDebounce         time.Duration       // defaults to kbForgottenDebounceDefault (5s); overridable in tests
+	flushingForget         bool                // true while a flushForgottenSources batch is executing
+	forgetWG               sync.WaitGroup      // tracks active flushForgottenSources workers
+	onForgetBatch          func(sources []string, removed int, err error)
+	pubMu                  sync.Mutex            // protects singleflight coalescing async onPublish & pool-warm workers
+	pubLatest              *store.State          // latest snapshot pending async overview/portrait refresh
+	pubDirty               bool                  // true when pubLatest has not yet been picked up by runPublishWorker
+	pubRunning             bool                  // true while the single runPublishWorker goroutine is active
+	pubClosed              bool                  // set by Close()/Stop() to prevent new timers/workers during shutdown
+	pubDebounce            time.Duration         // defaults to publishRefreshDebounceDefault; <0 skips debounce in tests
+	pubTimer               *time.Timer           // coalescing debounce timer before launching runPublishWorker
+	pubDoneCh              chan struct{}         // broadcast channel closed whenever pubGenDone advances or closes
+	pubGenQueued           uint64                // monotonic counter incremented on each onPublish enqueue
+	pubGenDone             uint64                // highest queued generation completed by runPublishWorker
+	pubWG                  sync.WaitGroup        // tracks active runPublishWorker goroutine
+	warmPending            *store.State          // latest snapshot queued for standalone warmMemoryPoolAsync
+	warmRunning            bool                  // singleflight guard for standalone warmMemoryPoolAsync
+	warmWG                 sync.WaitGroup        // tracks standalone warmMemoryPoolAsync worker
+	onPublishRefreshHook   func(st *store.State) // optional test observer invoked inside runPublishWorker
+	idleReclaimMu          sync.Mutex            // protects one-shot idle memguard.Reclaim timer & shutdown flag
+	idleReclaimTimer       *time.Timer           // single-shot timer fired once after idleReclaimDelay of inactivity
+	idleReclaimClosed      bool                  // set by Close() under idleReclaimMu before waiting on idleReclaimWG
+	idleReclaimDelay       time.Duration         // defaults to idleReclaimDelayDefault (30s); overridable in tests
+	idleReclaimFn          func(phase string) bool
+	idleReclaimWG          sync.WaitGroup
+	rbMu                   sync.Mutex             // protects lazily initialized managed rulebook service
+	rb                     *rulebook.Service      // zero-local-SSOT managed rulebook service + in-memory short cache
+	rbFBMu                 sync.Mutex             // protects transient in-memory UI feedback banners for rulebook actions
+	rbFB                   map[string]*rbFeedback // feedback id -> structured write feedback (never persisted to disk)
+	rbFBOrder              []string               // FIFO order for bounded feedback eviction
+	rbFBSeq                uint64                 // monotonic feedback id sequence
+	rbJobsMu               sync.Mutex             // protects rulebook-jobs worker lifecycle
+	rbJobsExecMu           sync.Mutex             // serializes rulebook-jobs pending directory execution
+	rbJobsClosed           bool                   // set by Close() before waiting on rbJobsWG
+	rbJobsCancel           context.CancelFunc     // cancels active rulebook-jobs polling goroutine
+	rbJobsWG               sync.WaitGroup         // tracks active rulebook-jobs polling goroutine
+	rbJobsInterval         time.Duration          // defaults to rulebookJobPollInterval (5s); overridable in tests
+	mainSessionResolver    func(context.Context) (string, error)
 }
+
+const (
+	kbForgottenDebounceDefault    = 5 * time.Second
+	publishRefreshDebounceDefault = 50 * time.Millisecond
+	idleReclaimDelayDefault       = 30 * time.Second
+)
 
 func newApp() *app { return &app{} }
 
@@ -71,10 +135,15 @@ func (a *app) init(ctx context.Context, in *ext.Init, hub *ext.Hub) (map[string]
 			return nil, err
 		}
 	}
+	installOpsTerms(dir) // before the store loads: classification reads the deployment's own ops terms
+	if fi, serr := os.Stat(filepath.Join(dir, "state.json")); serr == nil && fi.Size() > 0 {
+		memguard.PrepareStartupLimit(fi.Size())
+	}
 	st, err := store.Open(dir)
 	if err != nil {
 		return nil, err
 	}
+	memguard.ConvergeAfterStartup()
 	tz := cfg.Timezone
 	if tz == "" {
 		tz = in.Hub.Timezone
@@ -123,8 +192,13 @@ func (a *app) init(ctx context.Context, in *ext.Init, hub *ext.Hub) (map[string]
 		// Four calls at once in the daily pass: what the project's limit allows (model.LimitConcurrent, design v2
 		// §4.7); every call still waits for a turn of the shared limiter, reruns behind the scheduled passes.
 		Workers: model.LimitConcurrent}
+	a.c.SetPauseBackground(cfg.PauseBackground)
+	a.ensurePostWeeklyHooks()
 	a.openOverview(st.Dir) // before the first snapshot: its light refresh runs on every one
-	st.Lock()              // nothing runs yet: the health page's first snapshot
+	a.openLedger(st.Dir)   // v0.5 rule & guardrail ledger sidecar; missing file initializes smoothly
+	a.openPortrait(st.Dir) // v0.5 10-dimension self-portrait sidecar; missing file initializes smoothly
+	a.c.OnPublish = a.onPublish
+	st.Lock() // nothing runs yet: the health page's first snapshot
 	a.recalls = store.OpenRecall(st.Dir, st.S.Recall)
 	st.S.Recall = nil // moved to recall.json; dropped from state.json at its next save
 	if prev, err := profile.Load(st.Dir); err == nil && prev == nil && len(st.S.Entries) > 0 {
@@ -134,17 +208,164 @@ func (a *app) init(ctx context.Context, in *ext.Init, hub *ext.Hub) (map[string]
 		}
 		_ = profile.Save(st.Dir, profile.BuildWith(st.S, a.c.ProfileInput, time.Now(), lang))
 	}
+	a.seedPortraitAtStart(st.S, st.Dir)
 	a.c.Publish()
 	st.Unlock()
+	memguard.Reclaim("startup")
 	go a.applyMarks(context.WithoutCancel(ctx)) // marks a pass's run left queued when the process stopped
 	go a.applyReruns()                          // rerun requests a pass's run left queued when the process stopped
 	go a.recover(ctx)
 	go a.migrate(ctx)
 	if !a.member {
 		go a.schedule(ctx)
+		a.startRulebookJobWorker(ctx)
 	}
+	go func() {
+		<-ctx.Done()
+		a.Close()
+	}()
 	// The connector the manifest declares (the rerun tools, tools.go), said back to the hub as the program's own.
 	return map[string]any{"connectors": manifestConnectors()}, nil
+}
+
+func (a *app) isClosed() bool {
+	if a == nil {
+		return true
+	}
+	a.pubMu.Lock()
+	closed := a.pubClosed
+	a.pubMu.Unlock()
+	return closed
+}
+
+// Stop stops background async refresh/debounce timers and waits gracefully for all background workers to exit.
+func (a *app) Stop() {
+	a.Close()
+}
+
+// Close stops pending timers and waits gracefully for all async publish/warm/forget/flush workers so shutdown
+// and tests never leak goroutines or race with temporary directory cleanup.
+func (a *app) Close() {
+	if a == nil {
+		return
+	}
+	a.pubMu.Lock()
+	a.pubClosed = true
+	if a.pubTimer != nil {
+		a.pubTimer.Stop()
+		a.pubTimer = nil
+	}
+	a.pubLatest = nil
+	a.pubDirty = false
+	a.warmPending = nil
+	a.notifyPubWaitersLocked()
+	a.pubMu.Unlock()
+
+	a.forgetMu.Lock()
+	if a.forgetTimer != nil {
+		a.forgetTimer.Stop()
+		a.forgetTimer = nil
+	}
+	clear(a.pendingForget)
+	a.forgetMu.Unlock()
+
+	a.idleReclaimMu.Lock()
+	a.idleReclaimClosed = true
+	if a.idleReclaimTimer != nil {
+		a.idleReclaimTimer.Stop()
+		a.idleReclaimTimer = nil
+	}
+	a.idleReclaimMu.Unlock()
+
+	a.rbJobsMu.Lock()
+	a.rbJobsClosed = true
+	if a.rbJobsCancel != nil {
+		a.rbJobsCancel()
+		a.rbJobsCancel = nil
+	}
+	a.rbJobsMu.Unlock()
+
+	a.pubWG.Wait()
+	a.warmWG.Wait()
+	a.forgetWG.Wait()
+	a.shownWG.Wait()
+	a.dirtyWG.Wait()
+	a.idleReclaimWG.Wait()
+	a.rbJobsWG.Wait()
+}
+
+// cancelIdleReclaim stops any pending one-shot idle reclaim timer when new write activity starts.
+func (a *app) cancelIdleReclaim() {
+	if a == nil {
+		return
+	}
+	a.idleReclaimMu.Lock()
+	if a.idleReclaimTimer != nil {
+		a.idleReclaimTimer.Stop()
+		a.idleReclaimTimer = nil
+	}
+	a.idleReclaimMu.Unlock()
+}
+
+// reclaimOrScheduleIdle attempts an immediate memguard.Reclaim; if skipped by cooldown, it arms a single
+// one-shot timer (default 30s) that runs memguard.Reclaim("idle") once without spinning or repeating.
+func (a *app) reclaimOrScheduleIdle(phase string) {
+	if a == nil || a.isClosed() {
+		return
+	}
+	a.idleReclaimMu.Lock()
+	if a.idleReclaimClosed {
+		a.idleReclaimMu.Unlock()
+		return
+	}
+	fn := a.idleReclaimFn
+	if fn == nil {
+		fn = memguard.Reclaim
+	}
+	if a.idleReclaimTimer != nil {
+		a.idleReclaimTimer.Stop()
+		a.idleReclaimTimer = nil
+	}
+	delay := a.idleReclaimDelay
+	if delay <= 0 {
+		delay = idleReclaimDelayDefault
+	}
+	a.idleReclaimMu.Unlock()
+
+	if fn(phase) {
+		return
+	}
+	a.idleReclaimMu.Lock()
+	if a.idleReclaimClosed || a.isClosed() {
+		a.idleReclaimMu.Unlock()
+		return
+	}
+	if a.idleReclaimTimer != nil {
+		a.idleReclaimTimer.Stop()
+	}
+	a.idleReclaimTimer = time.AfterFunc(delay, a.runIdleReclaim)
+	a.idleReclaimMu.Unlock()
+}
+
+func (a *app) runIdleReclaim() {
+	a.idleReclaimMu.Lock()
+	a.idleReclaimTimer = nil
+	if a.idleReclaimClosed || a.isClosed() {
+		a.idleReclaimMu.Unlock()
+		return
+	}
+	fn := a.idleReclaimFn
+	if fn == nil {
+		fn = memguard.Reclaim
+	}
+	a.idleReclaimWG.Add(1)
+	a.idleReclaimMu.Unlock()
+	defer a.idleReclaimWG.Done()
+
+	if a.runningNow() != "" {
+		return
+	}
+	fn("idle")
 }
 
 // manifestConnectors is the manifest's contributes.connectors, as written there.
@@ -189,18 +410,116 @@ func (a *app) fast(ctx context.Context) {
 	a.finishRun(nil)
 }
 
+func (a *app) backgroundPaused() bool {
+	return a.c != nil && a.c.BackgroundPaused()
+}
+
+// SetPauseBackground toggles pause_background at runtime so an in-progress pass yields at the next safe
+// checkpoint boundary and automatic scheduling suspends immediately.
+func (a *app) SetPauseBackground(paused bool) {
+	if a.c == nil {
+		return
+	}
+	a.c.SetPauseBackground(paused)
+}
+
+// UpdateConfig hot-applies runtime scheduling, pause_background and standing_auto_promote configuration updates.
+func (a *app) UpdateConfig(raw json.RawMessage) error {
+	if a.c == nil {
+		return nil
+	}
+	cfg, err := curate.ParseConfig(raw)
+	if err != nil {
+		return err
+	}
+	a.c.SetPauseBackground(cfg.PauseBackground)
+	a.mu.Lock()
+	a.c.Cfg.DailyAt = cfg.DailyAt
+	a.c.Cfg.WeeklyAt = cfg.WeeklyAt
+	// I-3: standing_auto_promote switches at once; cached resident extras were compiled under the old mode.
+	promoteChanged := a.c.Cfg.StandingAutoPromote != cfg.StandingAutoPromote
+	a.c.Cfg.StandingAutoPromote = cfg.StandingAutoPromote
+	a.mu.Unlock()
+	if promoteChanged {
+		a.invalidateMemoryCaches()
+		log.Printf("enkeep-memory: standing_auto_promote is now %s", a.standingPromoteMode())
+	}
+	if cfg.PauseBackground {
+		log.Printf("enkeep-memory: pause_background enabled; automatic background tasks paused")
+	} else {
+		log.Printf("enkeep-memory: pause_background disabled; automatic scheduling active")
+	}
+	return nil
+}
+
+func (a *app) scheduleTimes() (dailyAt, weeklyAt string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.c == nil {
+		return "", ""
+	}
+	return a.c.Cfg.DailyAt, a.c.Cfg.WeeklyAt
+}
+
+// hasPendingWeeklyCheckpoint reports whether an unfinished weekly-checkpoint.json exists for week (including
+// the S11->S12 boundary where S11 already wrote State.Runs but S12a/S12b/S12c have not all finished yet).
+func (a *app) hasPendingWeeklyCheckpoint(week string) bool {
+	if a.c == nil || a.c.St == nil || a.c.St.Dir == "" {
+		return false
+	}
+	cp, err := curate.LoadWeeklyCheckpoint(a.c.St.Dir)
+	if err != nil || cp == nil {
+		return false
+	}
+	if week != "" && cp.Week != week {
+		return false
+	}
+	return !cp.HasCompleted(curate.StageS11AutoApplyFinalize) || !cp.HasCompleted(curate.StageS12SynthPostWeekly)
+}
+
+func (a *app) weeklyCheckpoint() *curate.WeeklyCheckpoint {
+	if a.c == nil || a.c.St == nil || a.c.St.Dir == "" {
+		return nil
+	}
+	cp, err := curate.LoadWeeklyCheckpoint(a.c.St.Dir)
+	if err != nil {
+		return nil
+	}
+	return cp
+}
+
+// runtimeHealth computes lock-free runtime memory, hot/cold storage sizes, and §2.4.3 alerts.
+func (a *app) runtimeHealth() memguard.RuntimeHealth {
+	sample := memguard.Sample()
+	var stateBytes int64
+	var evStats store.EventLogStats
+	if a.c != nil && a.c.St != nil {
+		stateBytes = a.c.St.StateFileBytes()
+		evStats = a.c.St.EventStats()
+	}
+	return memguard.EvaluateHealth(sample, stateBytes, evStats.ActiveBytes, evStats.ArchiveCount, evStats.ArchiveBytes)
+}
+
+func (a *app) ensurePostWeeklyHooks() {
+	if a.c == nil || a.c.PostWeekly != nil {
+		return
+	}
+	a.c.PostWeekly = &curate.PostWeeklyHooks{
+		LedgerMap:       a.runPostWeeklyLedgerMap,
+		PortraitRefresh: a.runPostWeeklyPortraitRefresh,
+	}
+}
+
 func (a *app) tick(ctx context.Context) {
 	c := a.c
+	if c == nil || a.backgroundPaused() {
+		return
+	}
 	nowFn := c.Now
 	if nowFn == nil {
 		nowFn = time.Now
 	}
 	now := nowFn().In(c.Loc)
-	at := func(hhmm string) time.Time {
-		var h, m int
-		fmt.Sscanf(hhmm, "%d:%d", &h, &m)
-		return time.Date(now.Year(), now.Month(), now.Day(), h, m, 0, 0, c.Loc)
-	}
 	yesterday := now.AddDate(0, 0, -1).Format("2006-01-02")
 	a.releaseProfiles(ctx)
 	// The model was unavailable to the last pass: nothing that needs it starts before the next try (State.ModelPause).
@@ -217,22 +536,26 @@ func (a *app) tick(ctx context.Context) {
 		a.start(ctx, "backfill", next)
 		return
 	}
-	if !now.Before(at(c.Cfg.DailyAt)) && !a.ran("daily", yesterday) {
+	dailyAtStr, weeklyAtStr := a.scheduleTimes()
+	if dailyAt, dailyEnabled := curate.ParseScheduleTime(dailyAtStr, now, c.Loc); dailyEnabled && !now.Before(dailyAt) && !a.ran("daily", yesterday) {
 		a.start(ctx, "daily", yesterday)
 		return
 	}
 	// The weekly pass, once due, goes before the reruns (design v2 §4.7: reruns are the low-priority queue; a long
-	// backfill must not hold the week's consolidation back).
+	// backfill must not hold the week's consolidation back). If weekly-checkpoint.json still exists for lastWeek
+	// (e.g. crash between S11 and S12c), weeklyDone stays false even though S11 wrote Runs, guaranteeing S12 resumes.
 	monday := now.AddDate(0, 0, -int((now.Weekday()+6)%7))
 	lastWeek := curate.ISOWeek(monday.AddDate(0, 0, -1).Format("2006-01-02"))
-	weeklyDue := now.Weekday() != time.Monday || !now.Before(at(c.Cfg.WeeklyAt))
-	if weeklyDue && !a.ran("weekly", lastWeek) {
+	weeklyAt, weeklyEnabled := curate.ParseScheduleTime(weeklyAtStr, now, c.Loc)
+	weeklyDue := weeklyEnabled && (now.Weekday() != time.Monday || !now.Before(weeklyAt))
+	weeklyDone := a.ran("weekly", lastWeek) && !a.hasPendingWeeklyCheckpoint(lastWeek)
+	if weeklyDue && !weeklyDone {
 		a.start(ctx, "weekly", lastWeek)
 		return
 	}
 	// The periodic overview (overview_app.go): the week's cross-event synthesis once the week's pass has run, and on
 	// the first Monday of a month the month's consolidation; before the report, which carries them, and the reruns.
-	if weeklyDue && a.ran("weekly", lastWeek) && a.overviewDue(lastWeek) {
+	if weeklyDue && weeklyDone && a.overviewDue(lastWeek) {
 		a.start(ctx, kindOverview, lastWeek)
 		return
 	}
@@ -511,13 +834,15 @@ func (a *app) start(ctx context.Context, kind, period string) bool {
 		} else if strings.HasPrefix(kind, kindOverview) {
 			err = a.runOverview(ctx, kind, period)
 		} else {
+			a.ensurePostWeeklyHooks()
 			_, err = a.c.RunWeekly(ctx, period, false)
-			if days, werr := curate.WeekDays(period); err == nil && werr == nil {
-				_, err = a.c.RunSynth(ctx, days[6], false) // the week's judgements, filed under patterns
-			}
 		}
 		a.finishRun(func() {
 			a.lastErr = ""
+			if errors.Is(err, curate.ErrBackgroundPaused) {
+				log.Printf("enkeep-memory %s %s: paused cleanly at checkpoint boundary", kind, period)
+				err = nil
+			}
 			if errors.Is(err, curate.ErrModelDown) {
 				a.paused = append(a.paused, triedKey(kind, period)) // tried again after the pause, not only at the next start
 			}
@@ -623,7 +948,8 @@ func (a *app) flushPendingShown() {
 	}
 }
 
-// finishRun flushes any proposals shown while the run held the store lock, then clears a.running and applies fn under a.mu.
+// finishRun flushes any proposals shown or dirty recordings queued while the run held the store lock,
+// then clears a.running and applies fn under a.mu.
 func (a *app) finishRun(fn func()) {
 	for {
 		a.mu.Lock()
@@ -633,11 +959,18 @@ func (a *app) finishRun(fn func()) {
 			a.c.MarkShown(ids)
 			continue
 		}
+		if len(a.pendingDirtyRecordings) > 0 && a.c != nil && a.c.St != nil {
+			dirty := a.takePendingDirtyLocked()
+			a.mu.Unlock()
+			a.persistDirtyRecordings(dirty)
+			continue
+		}
 		a.running = ""
 		if fn != nil {
 			fn()
 		}
 		a.mu.Unlock()
+		a.reclaimOrScheduleIdle("run_done")
 		return
 	}
 }
@@ -649,6 +982,106 @@ func (a *app) takePendingShownLocked() []string {
 	}
 	clear(a.pendingShown)
 	return ids
+}
+
+func (a *app) takePendingDirtyLocked() map[string]string {
+	out := make(map[string]string, len(a.pendingDirtyRecordings))
+	for id, reason := range a.pendingDirtyRecordings {
+		out[id] = reason
+	}
+	clear(a.pendingDirtyRecordings)
+	return out
+}
+
+// markRecordingDirty records a changed recording ID in State.DirtyRecordings without blocking on a running pass.
+func (a *app) markRecordingDirty(id, reason string) {
+	id = strings.TrimSpace(id)
+	if id == "" || a.readOnly || a.c == nil || a.c.St == nil {
+		return
+	}
+	if a.c.St.TryLock() {
+		curate.MarkRecordingDirty(a.c.St.S, id, reason)
+		if err := a.c.St.Save(); err != nil {
+			log.Printf("enkeep-memory: dirty recording %s save: %v", id, err)
+		}
+		a.c.Publish()
+		a.c.St.Unlock()
+		return
+	}
+	a.mu.Lock()
+	if a.pendingDirtyRecordings == nil {
+		a.pendingDirtyRecordings = map[string]string{}
+	}
+	a.pendingDirtyRecordings[id] = reason
+	if a.running != "" || a.flushingDirty {
+		a.mu.Unlock()
+		return
+	}
+	dirty := a.takePendingDirtyLocked()
+	a.mu.Unlock()
+	if a.tryPersistDirtyRecordings(dirty) {
+		return
+	}
+	a.mu.Lock()
+	for k, v := range dirty {
+		a.pendingDirtyRecordings[k] = v
+	}
+	if a.running != "" || a.flushingDirty {
+		a.mu.Unlock()
+		return
+	}
+	a.flushingDirty = true
+	a.dirtyWG.Add(1)
+	a.mu.Unlock()
+	go a.flushPendingDirtyRecordings()
+}
+
+func (a *app) tryPersistDirtyRecordings(dirty map[string]string) bool {
+	if len(dirty) == 0 || a.readOnly || a.c == nil || a.c.St == nil {
+		return true
+	}
+	if !a.c.St.TryLock() {
+		return false
+	}
+	defer a.c.St.Unlock()
+	for id, reason := range dirty {
+		curate.MarkRecordingDirty(a.c.St.S, id, reason)
+	}
+	if err := a.c.St.Save(); err != nil {
+		log.Printf("enkeep-memory: dirty recordings save: %v", err)
+	}
+	a.c.Publish()
+	return true
+}
+
+func (a *app) persistDirtyRecordings(dirty map[string]string) {
+	if len(dirty) == 0 || a.readOnly || a.c == nil || a.c.St == nil {
+		return
+	}
+	a.c.St.Lock()
+	defer a.c.St.Unlock()
+	for id, reason := range dirty {
+		curate.MarkRecordingDirty(a.c.St.S, id, reason)
+	}
+	if err := a.c.St.Save(); err != nil {
+		log.Printf("enkeep-memory: dirty recordings save: %v", err)
+	}
+	a.c.Publish()
+}
+
+func (a *app) flushPendingDirtyRecordings() {
+	defer a.dirtyWG.Done()
+	for {
+		a.mu.Lock()
+		if len(a.pendingDirtyRecordings) == 0 || a.running != "" {
+			a.flushingDirty = false
+			a.mu.Unlock()
+			return
+		}
+		dirty := a.takePendingDirtyLocked()
+		a.mu.Unlock()
+		a.persistDirtyRecordings(dirty)
+	}
 }
 
 func (a *app) badge() {
@@ -675,8 +1108,8 @@ func (a *app) pending() []*store.Proposal {
 	return out
 }
 
-// event: kb.forgotten removes everything derived from the forgotten source; kb.changed is only counted (the next
-// daily pass reads what changed).
+// event: kb.forgotten coalesces bursts in a 5-second debounce window before removing derived records;
+// kb.changed is only counted (and marks recordings dirty); config.changed hot-applies scheduling switches.
 func (a *app) event(ctx context.Context, method string, params json.RawMessage) (any, error) {
 	switch method {
 	case "kb.forgotten":
@@ -684,20 +1117,169 @@ func (a *app) event(ctx context.Context, method string, params json.RawMessage) 
 		if err := json.Unmarshal(params, &e); err != nil {
 			return nil, err
 		}
-		n, err := a.c.Forget(e.Source)
-		log.Printf("enkeep-memory: source %q forgotten, %d derived records removed", e.Source, n)
-		return nil, err
+		a.enqueueForget(e.Source)
+		return nil, nil
+	case "config.changed", "extension.config.changed":
+		var env struct {
+			Config json.RawMessage `json:"config"`
+		}
+		if len(params) > 0 && json.Unmarshal(params, &env) == nil && len(env.Config) > 0 {
+			return nil, a.UpdateConfig(env.Config)
+		}
+		if len(params) > 0 {
+			return nil, a.UpdateConfig(params)
+		}
+		return nil, nil
 	case "kb.changed":
 		a.mu.Lock()
 		a.changed++
 		a.mu.Unlock()
+		var e wire.KBChangedEvent
+		if len(params) > 0 && json.Unmarshal(params, &e) == nil {
+			kind := strings.ToLower(strings.TrimSpace(e.Kind))
+			if (kind == "recordings" || kind == "recording") && strings.TrimSpace(e.ID) != "" {
+				reason := strings.TrimSpace(e.What)
+				if reason == "" {
+					reason = "kb.changed"
+				} else {
+					reason = "kb.changed:" + reason
+				}
+				a.markRecordingDirty(strings.TrimSpace(e.ID), reason)
+			}
+		}
 	case hubapi.LedgerChanged:
-		// An owner's "wrong" mark on a ledger entry (persona #13106): a hint only. The next read of the ledger leaves the
-		// entry out, so its quote no longer verifies anything. Subscribed once a hub with the ledger is deployed (the
-		// manifest cannot name the event before: a hub that does not know it refuses the manifest).
-		a.c.LedgerChanged()
+		// An owner's "wrong" mark or managed rulebook update on a ledger entry: forget cached ledger reads and
+		// immediately invalidate the in-memory rulebook short cache so subsequent reads reflect the Hub SSOT.
+		if a.c != nil {
+			a.c.LedgerChanged()
+		}
+		var ev struct {
+			ID       string `json:"id"`
+			RecordID string `json:"record_id"`
+			Status   string `json:"status"`
+			Rulebook string `json:"rulebook"`
+			Text     string `json:"text"`
+			Reason   string `json:"reason"`
+		}
+		if len(params) > 0 && json.Unmarshal(params, &ev) == nil {
+			rb := strings.TrimSpace(ev.Rulebook)
+			if rb != "" {
+				a.invalidateRulebookCache(rb)
+			} else {
+				a.invalidateRulebookCache("")
+			}
+			// Path D (v0.6 P0-8): Hub assistant.entries.changed(status="wrong") for non-rulebook entries
+			// propagates into shared lineage tombstones across local L0, ledger, and portrait + invalidates caches.
+			if strings.EqualFold(strings.TrimSpace(ev.Status), "wrong") && rb == "" {
+				a.handleHubMarkWrong(ctx, ev.ID, ev.RecordID, ev.Text, ev.Reason)
+			}
+		} else {
+			a.invalidateRulebookCache("")
+		}
 	}
 	return nil, nil
+}
+
+// rulebookService returns the stateless managed-rulebook orchestration service backed by the Hub RPC client
+// and an in-memory short read cache (never persisting local SSOT files).
+func (a *app) rulebookService() *rulebook.Service {
+	a.rbMu.Lock()
+	defer a.rbMu.Unlock()
+	if a.rb != nil {
+		return a.rb
+	}
+	var client hubapi.RulebookClient
+	if rc, ok := a.hubAPI.(hubapi.RulebookClient); ok && rc != nil {
+		client = rc
+	} else if a.hub != nil {
+		client = &hubapi.HTTP{Call: a.hub.Call}
+	}
+	var mdl model.Model
+	loc := a.hubLoc
+	if a.c != nil {
+		mdl = a.c.Model
+		if a.c.Loc != nil {
+			loc = a.c.Loc
+		}
+	}
+	svc := rulebook.NewService(client, mdl, loc)
+	svc.Logf = a.logf
+	a.rb = svc
+	return svc
+}
+
+// invalidateRulebookCache clears the in-memory rulebook read cache immediately (empty slug clears all rulebooks).
+func (a *app) invalidateRulebookCache(slug string) {
+	a.rbMu.Lock()
+	svc := a.rb
+	a.rbMu.Unlock()
+	if svc != nil {
+		svc.InvalidateCache(slug)
+	}
+}
+
+// enqueueForget coalesces bursts of kb.forgotten notifications over forgetDebounce (default 5s)
+// so N rapid notifications trigger one streaming ForgetSources pass instead of N full scans.
+func (a *app) enqueueForget(source string) {
+	source = strings.TrimSpace(source)
+	if source == "" || a.readOnly || a.c == nil {
+		return
+	}
+	a.forgetMu.Lock()
+	if a.pendingForget == nil {
+		a.pendingForget = map[string]struct{}{}
+	}
+	a.pendingForget[source] = struct{}{}
+	delay := a.forgetDebounce
+	if delay <= 0 {
+		delay = kbForgottenDebounceDefault
+	}
+	if a.forgetTimer != nil {
+		a.forgetTimer.Stop()
+	}
+	a.forgetTimer = time.AfterFunc(delay, a.flushForgottenSources)
+	a.forgetMu.Unlock()
+}
+
+func (a *app) flushForgottenSources() {
+	a.forgetMu.Lock()
+	if a.flushingForget {
+		// Active flusher will pick up remaining sources once its pass finishes.
+		a.forgetTimer = nil
+		a.forgetMu.Unlock()
+		return
+	}
+	a.flushingForget = true
+	a.forgetTimer = nil
+	a.forgetWG.Add(1)
+	a.forgetMu.Unlock()
+	defer a.forgetWG.Done()
+	for {
+		a.forgetMu.Lock()
+		if len(a.pendingForget) == 0 || a.forgetTimer != nil {
+			a.flushingForget = false
+			a.forgetMu.Unlock()
+			return
+		}
+		srcs := make([]string, 0, len(a.pendingForget))
+		for s := range a.pendingForget {
+			srcs = append(srcs, s)
+		}
+		clear(a.pendingForget)
+		cb := a.onForgetBatch
+		a.forgetMu.Unlock()
+
+		sort.Strings(srcs)
+		n, err := a.c.ForgetSources(srcs)
+		if err != nil {
+			log.Printf("enkeep-memory: batch forget %d source(s) (%s): %v", len(srcs), strings.Join(srcs, ", "), err)
+		} else {
+			log.Printf("enkeep-memory: batch forgotten %d source(s) (%s), %d derived records removed", len(srcs), strings.Join(srcs, ", "), n)
+		}
+		if cb != nil {
+			cb(srcs, n, err)
+		}
+	}
 }
 
 func short(s string, n int) string {
@@ -745,4 +1327,728 @@ func (a *app) releaseProfiles(ctx context.Context) {
 			log.Printf("enkeep-memory: release person profiles: %v", err)
 		}
 	}
+}
+
+// ---- v0.5 sidecar holders (ledger-state.json & portrait.json) -----------------------------------------------------
+
+func (a *app) prefLang() string {
+	if a.c != nil {
+		if a.c.Cfg.Language != "" {
+			return a.c.Cfg.Language
+		}
+		if a.c.Lang != "" {
+			return a.c.Lang
+		}
+	}
+	return "zh-Hans"
+}
+
+func latestActiveDay(st *store.State) string {
+	if st == nil || len(st.ActiveDays) == 0 {
+		return ""
+	}
+	return st.ActiveDays[len(st.ActiveDays)-1]
+}
+
+// openLedger opens ledger-state.json beside state.json. Missing files initialize an empty state cleanly;
+// unreadable files log a warning and leave the ledger off rather than blocking startup.
+func (a *app) openLedger(dir string) {
+	if dir == "" {
+		return
+	}
+	h, err := ledger.Open(dir)
+	if err != nil {
+		log.Printf("enkeep-memory: ledger state not read, ledger off until fixed: %v", err)
+		return
+	}
+	a.led = h
+}
+
+func (a *app) ensureLedger() *ledger.Holder {
+	if a.led != nil {
+		return a.led
+	}
+	if a.c != nil && a.c.St != nil && a.c.St.Dir != "" {
+		a.openLedger(a.c.St.Dir)
+	}
+	return a.led
+}
+
+func (a *app) ledgerSnapshot() *ledger.State {
+	if a.led == nil {
+		return nil
+	}
+	return a.led.Snapshot()
+}
+
+func (a *app) reloadLedger() {
+	if a.led == nil {
+		return
+	}
+	prev := a.ledgerSnapshot()
+	if err := a.led.Reload(); err != nil {
+		log.Printf("enkeep-memory: ledger reload: %v", err)
+		return
+	}
+	next := a.ledgerSnapshot()
+	if next != prev && (prev == nil || next == nil || prev.UpdatedAt != next.UpdatedAt || len(prev.Rules) != len(next.Rules)) {
+		a.invalidateMemoryCaches()
+	}
+}
+
+func (a *app) ledgerPolicy() ledger.Policy {
+	if a != nil && a.c != nil {
+		return a.c.Cfg.LedgerPolicy()
+	}
+	return ledger.DefaultPolicy()
+}
+
+// ledgerResidentItems projects the ledger for portrait builds exactly as memory_source.go projects it for the
+// resident exit: st backs each rule's provenance (Scheme A quotes, scene types, high-start corrections) so
+// StandingQualified and HotSlotEligible agree with the live exit under the same policy.
+func (a *app) ledgerResidentItems(st *store.State) []entry.ResidentLedgerItem {
+	if ls := a.ledgerSnapshot(); ls != nil {
+		return ls.ExportResidentWithPolicy(st, "", a.ledgerPolicy())
+	}
+	return nil
+}
+
+// seedPortraitAtStart writes a first deterministic portrait.json at start-up when none exists yet. Only a missing
+// file is seeded: an existing one (a model portrait above all) is never rebuilt here, and an unreadable one is left
+// for the owner rather than overwritten.
+func (a *app) seedPortraitAtStart(st *store.State, dir string) {
+	if st == nil || a.portraitLoadedSnapshot() != nil || len(st.Entries) == 0 || portrait.Exists(dir) {
+		return
+	}
+	pt := portrait.Build(st, portrait.BuildOptions{
+		Now:              time.Now(),
+		Lang:             a.prefLang(),
+		DataThrough:      latestActiveDay(st),
+		LedgerItems:      a.ledgerResidentItems(st),
+		RejectedLineages: a.sharedRejectedLineages(),
+	})
+	if pt.ConfirmedCount > 0 || pt.ProposedCount > 0 || pt.SensitiveCount > 0 || pt.BioOverview != "" {
+		_ = portrait.Save(dir, pt)
+		a.setPortrait(pt)
+	}
+}
+
+// openPortrait loads portrait.json beside state.json if it exists. Missing files are not an error.
+func (a *app) openPortrait(dir string) {
+	if dir == "" {
+		return
+	}
+	pt, err := portrait.LoadExisting(dir)
+	if err != nil {
+		log.Printf("enkeep-memory: portrait state not read: %v", err)
+		return
+	}
+	if pt != nil {
+		prev := a.portraitLoadedSnapshot()
+		if prev == nil || pt.GeneratedAt != prev.GeneratedAt || pt.BasisHash != prev.BasisHash || pt.Mode != prev.Mode {
+			a.setPortrait(pt)
+		}
+	}
+}
+
+func (a *app) portraitLoadedSnapshot() *portrait.Portrait {
+	a.portraitMu.RLock()
+	defer a.portraitMu.RUnlock()
+	return a.portraitSnap
+}
+
+func (a *app) setPortrait(pt *portrait.Portrait) {
+	a.portraitMu.Lock()
+	a.portraitSnap = pt
+	a.portraitMu.Unlock()
+	a.invalidateMemoryCaches()
+}
+
+// portraitSnapshot returns the cached portrait.json snapshot or builds a deterministic in-memory view without blocking.
+func (a *app) portraitSnapshot(st *store.State) *portrait.Portrait {
+	if pt := a.portraitLoadedSnapshot(); pt != nil {
+		return pt
+	}
+	return portrait.Build(st, portrait.BuildOptions{
+		Now:              time.Now(),
+		Lang:             a.prefLang(),
+		DataThrough:      latestActiveDay(st),
+		LedgerItems:      a.ledgerResidentItems(st),
+		RejectedLineages: a.sharedRejectedLineages(),
+	})
+}
+
+// portraitRefreshLight refreshes portrait.json deterministically (0 LLM) on snapshot publish, preserving user edits
+// and decisions. Skips writing when a brand-new state has no entries or ledger rules yet.
+func (a *app) portraitRefreshLight(st *store.State) {
+	if a.readOnly || st == nil || a.c == nil || a.c.St == nil || a.c.St.Dir == "" {
+		return
+	}
+	ledItems := a.ledgerResidentItems(st)
+	if len(st.Entries) == 0 && len(ledItems) == 0 && a.portraitLoadedSnapshot() == nil {
+		return
+	}
+	pt, err := portrait.Refresh(context.Background(), st, a.c.St.Dir, portrait.RefreshOptions{
+		Lang:             a.prefLang(),
+		DataThrough:      latestActiveDay(st),
+		LedgerItems:      ledItems,
+		RejectedLineages: a.sharedRejectedLineages(),
+		SkipModel:        true,
+	})
+	if err != nil {
+		log.Printf("enkeep-memory: portrait light refresh: %v", err)
+		return
+	}
+	if pt != nil {
+		prev := a.portraitLoadedSnapshot()
+		if prev == nil || pt.GeneratedAt != prev.GeneratedAt || pt.BasisHash != prev.BasisHash || pt.Mode != prev.Mode {
+			a.setPortrait(pt)
+		}
+	}
+}
+
+// runLedgerMap executes ledger.Map on a read-only CoW snapshot so no model call holds the store lock and
+// no full State.Clone() is allocated, then persists ledger-state.json and syncs LinkedRefs + Tier 2 ledger
+// proposals back to state.json via CoW MutateEntry under a short lock.
+func (a *app) runLedgerMap(ctx context.Context, asOfDay string, skipModel bool, force bool) (*ledger.MapResult, error) {
+	if a.c == nil || a.c.St == nil {
+		return nil, errors.New("curator not ready")
+	}
+	h := a.ensureLedger()
+	if h == nil {
+		return nil, errors.New("ledger unavailable")
+	}
+	_ = h.Reload()
+	snap, err := a.snapshotState()
+	if err != nil {
+		a.c.St.Lock()
+		snap = a.c.St.ReadProjection(time.Now())
+		a.c.St.Unlock()
+	}
+	ls := h.Snapshot().Clone()
+	var m model.Model
+	if !skipModel {
+		m = a.c.Model
+	}
+	pol := a.ledgerPolicy()
+	res, err := ledger.Map(ctx, snap, ls, ledger.MapOptions{
+		Model:           m,
+		Tier:            model.Medium,
+		Lang:            a.prefLang(),
+		Now:             a.c.Now,
+		AsOfDay:         asOfDay,
+		Force:           force,
+		ReadOnlyEntries: true,
+		Policy:          &pol,
+		Logf:            a.logf,
+	})
+	if err != nil {
+		return res, err
+	}
+	if res == nil || res.SkippedUnchanged {
+		return res, nil
+	}
+	if uerr := h.Update(func(cur *ledger.State) (bool, error) {
+		*cur = *ls
+		return true, nil
+	}); uerr != nil {
+		return res, uerr
+	}
+	if !a.readOnly {
+		a.c.St.Lock()
+		changed := false
+		for id, ref := range res.LinkedRefs {
+			if ref == "" {
+				continue
+			}
+			if live := a.c.St.S.Entries[id]; live != nil && live.LedgerRef != ref {
+				live = a.c.St.MutateEntry(id)
+				live.LedgerRef = ref
+				changed = true
+			}
+		}
+		if len(res.Proposals) > 0 && a.c.ProposeLedgerActions(res.Proposals) > 0 {
+			changed = true
+		}
+		if changed {
+			if serr := a.c.St.Save(); serr != nil {
+				log.Printf("enkeep-memory: ledger map sync save: %v", serr)
+			}
+			a.c.Publish()
+		}
+		a.c.St.Unlock()
+	}
+	return res, nil
+}
+
+// runPostWeeklyLedgerMap executes S12b_ledger_map inside RunWeekly under weekly-checkpoint.json protection.
+func (a *app) runPostWeeklyLedgerMap(ctx context.Context, asOfDay string) error {
+	if a.readOnly || a.c == nil || a.c.St == nil || a.c.St.Dir == "" {
+		return nil
+	}
+	if a.backfillNext() != "" {
+		return nil
+	}
+	res, err := a.runLedgerMap(ctx, asOfDay, false, false)
+	if err != nil {
+		log.Printf("enkeep-memory: weekly ledger map: %v", err)
+		return err
+	}
+	if res != nil && !res.SkippedUnchanged {
+		log.Printf("enkeep-memory: weekly ledger map: candidates=%d created=%d attached=%d merged=%d compacted=%d",
+			res.Candidates, res.Created, res.Attached, res.Merged, res.Compacted)
+	}
+	return nil
+}
+
+// runPostWeeklyPortraitRefresh executes S12c_portrait_refresh inside RunWeekly under weekly-checkpoint.json protection.
+func (a *app) runPostWeeklyPortraitRefresh(ctx context.Context, asOfDay string) error {
+	if a.readOnly || a.c == nil || a.c.St == nil || a.c.St.Dir == "" {
+		return nil
+	}
+	if a.backfillNext() != "" {
+		return nil
+	}
+	st, err := a.snapshotState()
+	if err != nil {
+		a.c.St.Lock()
+		st = a.c.St.ReadProjection(time.Now())
+		a.c.St.Unlock()
+	}
+	pt, err := portrait.Refresh(ctx, st, a.c.St.Dir, portrait.RefreshOptions{
+		Model:            a.c.Model,
+		Tier:             model.Medium,
+		Lang:             a.prefLang(),
+		DataThrough:      asOfDay,
+		LedgerItems:      a.ledgerResidentItems(st),
+		RejectedLineages: a.sharedRejectedLineages(),
+		Now:              a.c.Now,
+		Logf:             a.logf,
+	})
+	if err != nil {
+		log.Printf("enkeep-memory: weekly portrait refresh: %v", err)
+		return err
+	}
+	if pt != nil {
+		a.setPortrait(pt)
+		a.warmMemoryPoolAsync()
+	}
+	return nil
+}
+
+// runV05PostWeekly runs ledger.Map and model-assisted portrait.Refresh after the weekly curation + synth passes.
+func (a *app) runV05PostWeekly(ctx context.Context, asOfDay string) {
+	_ = a.runPostWeeklyLedgerMap(ctx, asOfDay)
+	_ = a.runPostWeeklyPortraitRefresh(ctx, asOfDay)
+}
+
+// --- Shared Lineage Tombstone Writebacks (Paths A/B/C/D, P0-8) & I-8 Collateral Observability ---
+
+type lineageSpec struct {
+	LedgerRef   string
+	EvidenceIDs []string
+	Text        string
+	OriginID    string
+}
+
+type tombstoneHealthSummary struct {
+	TombstoneCount     int
+	CollateralCount    int
+	CollateralRuleIDs  []string
+	CollateralClaimIDs []string
+}
+
+func stripMemoryIDPrefix(id string) string {
+	id = strings.TrimSpace(id)
+	id = strings.TrimPrefix(id, "memory-extension:")
+	id = strings.TrimPrefix(id, "id:")
+	return strings.TrimSpace(id)
+}
+
+func isLedgerRuleIDStr(id string) bool {
+	s := strings.TrimSpace(id)
+	return strings.HasPrefix(s, "lr-") || strings.HasPrefix(s, "lg-") || strings.HasPrefix(s, "lp-")
+}
+
+// sharedRejectedLineages returns the merged read-only slice of shared lineage tombstones across ledger & portrait.
+func (a *app) sharedRejectedLineages() []entry.LineageTombstone {
+	var out []entry.LineageTombstone
+	if ls := a.ledgerSnapshot(); ls != nil && len(ls.RejectedLineages) > 0 {
+		out = append(out, ls.RejectedLineages...)
+	}
+	if pt := a.portraitLoadedSnapshot(); pt != nil && len(pt.RejectedLineages) > 0 {
+		out = append(out, pt.RejectedLineages...)
+	}
+	return out
+}
+
+// syncLedgerRejection writes a shared lineage tombstone into ledger-state.json, retires all matching rules,
+// optionally appends a counter sighting on retired rules (Path A), and invalidates memory caches.
+// Lock order note: acquires only ledger.Holder.mu; never acquires a.c.St.Lock().
+func (a *app) syncLedgerRejection(ledgerRef string, evidenceIDs []string, text, markedBy, at, reason, counterID string) []string {
+	h := a.ensureLedger()
+	if h == nil {
+		return nil
+	}
+	_ = h.Reload()
+	day := strings.TrimSpace(at)
+	if len(day) >= 10 {
+		day = day[:10]
+	}
+	if day == "" && a.c != nil {
+		day = a.localDay()
+	}
+	var retired []string
+	if err := h.Update(func(ls *ledger.State) (bool, error) {
+		retired = ls.RetireByLineage(ledgerRef, evidenceIDs, text, markedBy, day, reason)
+		if counterID != "" {
+			targets := slices.Clone(retired)
+			if r := ls.Resolve(ledgerRef); r != nil && !slices.Contains(targets, r.ID) {
+				targets = append(targets, r.ID)
+			}
+			for _, rid := range targets {
+				r := ls.Resolve(rid)
+				if r == nil {
+					continue
+				}
+				if !slices.Contains(r.CounterIDs, counterID) {
+					r.CounterIDs = append(r.CounterIDs, counterID)
+				}
+				if len(r.CounterIDs) > r.CounterCount {
+					r.CounterCount = len(r.CounterIDs)
+				}
+				if day != "" && !slices.Contains(r.CounterDays, day) {
+					r.CounterDays = append(r.CounterDays, day)
+					sort.Strings(r.CounterDays)
+				}
+				if !slices.ContainsFunc(r.CounterEvents, func(ev ledger.SightingEvent) bool { return ev.ID == counterID }) {
+					r.CounterEvents = append(r.CounterEvents, ledger.SightingEvent{
+						ID:    counterID,
+						Day:   day,
+						Quote: reason,
+					})
+				}
+			}
+		}
+		return true, nil
+	}); err != nil {
+		a.logf("enkeep-memory: sync ledger rejection: %v", err)
+	}
+	a.invalidateMemoryCaches()
+	return retired
+}
+
+// syncPortraitRejectionLocked writes a shared lineage tombstone into portrait.json, marks matching claims rejected,
+// saves portrait.json, swaps the in-memory snapshot, and invalidates memory caches. Caller holds a.c.St.Lock().
+func (a *app) syncPortraitRejectionLocked(ledgerRef string, evidenceIDs []string, text, markedBy, now, reason string) []string {
+	if a.c == nil || a.c.St == nil {
+		return nil
+	}
+	var rejected []string
+	err := a.mutatePortraitLocked(func(st *store.State, pt *portrait.Portrait, tsNow string) (bool, error) {
+		at := strings.TrimSpace(now)
+		if at == "" {
+			at = tsNow
+		}
+		rejected = pt.RejectByLineage(ledgerRef, evidenceIDs, text, markedBy, at, reason)
+		// Always persist when a valid tombstone lineage was provided so future rebuilds cannot resurrect it.
+		return ledgerRef != "" || len(evidenceIDs) > 0 || strings.TrimSpace(text) != "", nil
+	})
+	if err != nil {
+		a.logf("enkeep-memory: sync portrait rejection: %v", err)
+	}
+	return rejected
+}
+
+// syncPortraitRejection acquires a.c.St.Lock() and runs syncPortraitRejectionLocked.
+func (a *app) syncPortraitRejection(ledgerRef string, evidenceIDs []string, text, markedBy, now, reason string) []string {
+	if a.c == nil || a.c.St == nil {
+		return nil
+	}
+	a.c.St.Lock()
+	defer a.c.St.Unlock()
+	return a.syncPortraitRejectionLocked(ledgerRef, evidenceIDs, text, markedBy, now, reason)
+}
+
+// markWrongAndSyncLineageLocked processes one or more entry / ledger-rule / portrait-claim IDs under a.c.St.Lock():
+// marks L0 entries wrong (where present), writes shared lineage tombstones to BOTH ledger and portrait,
+// retires matching ledger rules, rejects matching portrait claims, and invalidates memory caches.
+func (a *app) markWrongAndSyncLineageLocked(ids []string, markedBy, reason string) (markedLabels []string, missing []string, l0Changed bool) {
+	if a.c == nil || a.c.St == nil {
+		return nil, ids, false
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	today := a.localDay()
+
+	// Load current portrait & ledger snapshots for ID resolution across all 3 stores.
+	var pt *portrait.Portrait
+	if loaded, err := portrait.LoadExisting(a.c.St.Dir); err == nil && loaded != nil {
+		pt = loaded
+	} else {
+		pt = a.portraitLoadedSnapshot()
+	}
+	if h := a.ensureLedger(); h != nil {
+		_ = h.Reload()
+	}
+	ls := a.ledgerSnapshot()
+
+	var specs []lineageSpec
+	for _, rawID := range ids {
+		id := stripMemoryIDPrefix(rawID)
+		if id == "" {
+			continue
+		}
+		if e := a.c.St.S.Entries[id]; e != nil {
+			if _, err := a.c.MarkWrongBy(id, markedBy, reason); err == nil {
+				l0Changed = true
+				line := recall.Line(e)
+				specs = append(specs, lineageSpec{
+					LedgerRef:   strings.TrimSpace(e.LedgerRef),
+					EvidenceIDs: []string{e.ID},
+					Text:        line,
+					OriginID:    e.ID,
+				})
+				markedLabels = append(markedLabels, fmt.Sprintf("%s (%s)", id, cut(line, 60)))
+				continue
+			}
+		}
+		if ls != nil {
+			if r := ls.Resolve(id); r != nil {
+				baseIDs := r.BaseEvidenceIDs()
+				// Mark directly-linked L0 entries whose LedgerRef explicitly points to r.ID wrong as well.
+				for _, eid := range baseIDs {
+					if e := a.c.St.S.Entries[eid]; e != nil && strings.TrimSpace(e.LedgerRef) == r.ID {
+						if _, err := a.c.MarkWrongBy(eid, markedBy, reason); err == nil {
+							l0Changed = true
+						}
+					}
+				}
+				specs = append(specs, lineageSpec{
+					LedgerRef:   r.ID,
+					EvidenceIDs: baseIDs,
+					Text:        r.Text,
+					OriginID:    r.ID,
+				})
+				markedLabels = append(markedLabels, fmt.Sprintf("%s (%s)", r.ID, cut(r.EffectiveText(), 60)))
+				continue
+			}
+		}
+		if pt != nil {
+			if cl, ok := pt.FindClaim(id); ok {
+				evIDs := portrait.ClaimBaseEvidenceIDs(cl)
+				ref := portrait.ClaimLedgerRef(cl)
+				for _, eid := range evIDs {
+					if e := a.c.St.S.Entries[eid]; e != nil && ref == "" && strings.TrimSpace(e.LedgerRef) != "" {
+						ref = strings.TrimSpace(e.LedgerRef)
+					}
+				}
+				specs = append(specs, lineageSpec{
+					LedgerRef:   ref,
+					EvidenceIDs: evIDs,
+					Text:        cl.Shown(),
+					OriginID:    cl.ID,
+				})
+				markedLabels = append(markedLabels, fmt.Sprintf("%s (%s)", cl.ID, cut(cl.Shown(), 60)))
+				continue
+			}
+		}
+		missing = append(missing, id)
+	}
+
+	for _, sp := range specs {
+		a.syncLedgerRejection(sp.LedgerRef, sp.EvidenceIDs, sp.Text, markedBy, today, reason, "")
+		a.syncPortraitRejectionLocked(sp.LedgerRef, sp.EvidenceIDs, sp.Text, markedBy, now, reason)
+	}
+	if len(specs) > 0 || l0Changed {
+		a.invalidateMemoryCaches()
+	}
+	return markedLabels, missing, l0Changed
+}
+
+// handleHubMarkWrong implements Path D (v0.6 P0-8): when Hub emits assistant.entries.changed with
+// status="wrong" for a non-rulebook entry, propagate the rejection into local L0, ledger, portrait,
+// shared lineage tombstones, and invalidate memory caches immediately.
+func (a *app) handleHubMarkWrong(ctx context.Context, eventID, recordID, text, reason string) {
+	if a == nil {
+		return
+	}
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		reason = "hub_mark_wrong"
+	}
+	var candIDs []string
+	for _, raw := range []string{recordID, eventID} {
+		if id := stripMemoryIDPrefix(raw); id != "" && !slices.Contains(candIDs, id) {
+			candIDs = append(candIDs, id)
+		}
+	}
+	if len(candIDs) == 0 && strings.TrimSpace(text) == "" {
+		return
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	today := a.localDay()
+
+	fallbackSpec := func() (ledgerRef string, evIDs []string) {
+		for _, id := range candIDs {
+			if isLedgerRuleIDStr(id) {
+				if ledgerRef == "" {
+					ledgerRef = id
+				}
+			} else if !strings.HasPrefix(id, "pt-") {
+				evIDs = append(evIDs, id)
+			}
+		}
+		return ledgerRef, entry.NormalizeLineageIDs(evIDs)
+	}
+
+	if a.c != nil && a.c.St != nil {
+		if a.c.St.LockWithin(toolWait) {
+			marked, _, l0Changed := a.markWrongAndSyncLineageLocked(candIDs, "hub_mark_wrong", reason)
+			if len(marked) == 0 {
+				// No existing local entity matched by ID yet: still persist a lineage tombstone so future builds
+				// or seed re-imports carrying this ID or text never resurrect it.
+				ref, evIDs := fallbackSpec()
+				a.syncLedgerRejection(ref, evIDs, text, "hub_mark_wrong", today, reason, "")
+				a.syncPortraitRejectionLocked(ref, evIDs, text, "hub_mark_wrong", now, reason)
+			}
+			if l0Changed {
+				a.withdraw(ctx)
+				if err := a.c.St.Save(); err != nil {
+					a.logf("enkeep-memory: hub mark wrong save: %v", err)
+				} else {
+					a.c.Publish()
+				}
+			}
+			a.c.St.Unlock()
+		} else {
+			// Store lock busy (e.g. daily pass in progress): queue L0 mark and immediately record tombstone in ledger.
+			if len(candIDs) > 0 {
+				_, _ = a.queueMarks(candIDs, reason)
+			}
+			ref, evIDs := fallbackSpec()
+			a.syncLedgerRejection(ref, evIDs, text, "hub_mark_wrong", today, reason, "")
+		}
+	} else {
+		ref, evIDs := fallbackSpec()
+		a.syncLedgerRejection(ref, evIDs, text, "hub_mark_wrong", today, reason, "")
+	}
+	a.invalidateMemoryCaches()
+	a.warmMemoryPoolAsync()
+}
+
+// tombstoneHealthSummary computes lock-free shared tombstone counts and non-origin collateral hits (v0.6 I-8)
+// across both ledger-state.json and portrait.json for display on the health page.
+func (a *app) tombstoneHealthSummary() tombstoneHealthSummary {
+	var out tombstoneHealthSummary
+	if a == nil {
+		return out
+	}
+	ls := a.ledgerSnapshot()
+	pt := a.portraitLoadedSnapshot()
+
+	// Collect unique canonical tombstones across ledger & portrait.
+	seenTS := map[string]bool{}
+	var allTS []entry.LineageTombstone
+	addTS := func(raw entry.LineageTombstone) {
+		c := raw.Canonical()
+		if c.TextFingerprint != "" {
+			c.TextFingerprint = norm.Q(c.TextFingerprint)
+		}
+		if c.Empty() {
+			return
+		}
+		k := c.LedgerRef + "|" + strings.Join(c.EvidenceIDs, ",") + "|" + c.TextFingerprint
+		if seenTS[k] {
+			return
+		}
+		seenTS[k] = true
+		allTS = append(allTS, c)
+	}
+	if ls != nil {
+		for _, ts := range ls.RejectedLineages {
+			addTS(ts)
+		}
+	}
+	if pt != nil {
+		for _, ts := range pt.RejectedLineages {
+			addTS(ts)
+		}
+	}
+	out.TombstoneCount = len(allTS)
+	if len(allTS) == 0 {
+		return out
+	}
+
+	// 1. Collateral ledger rules matched solely via shared EvidenceIDs (non-origin rules).
+	if ls != nil && len(ls.Rules) > 0 {
+		isExplicitRuleOrigin := func(r *ledger.LedgerRule) bool {
+			rq := norm.Q(r.Text)
+			for _, ts := range allTS {
+				if ts.LedgerRef != "" && ts.LedgerRef == r.ID {
+					return true
+				}
+				if ts.TextFingerprint != "" && rq != "" && rq == ts.TextFingerprint {
+					return true
+				}
+			}
+			return false
+		}
+		collRules := map[string]bool{}
+		for _, ts := range allTS {
+			if len(ts.EvidenceIDs) == 0 {
+				continue
+			}
+			var evHits []*ledger.LedgerRule
+			for _, r := range ls.Rules {
+				if r == nil || r.MergedInto != "" {
+					continue
+				}
+				baseIDs := r.BaseEvidenceIDs()
+				hit := false
+				for _, id := range baseIDs {
+					if slices.Contains(ts.EvidenceIDs, id) {
+						hit = true
+						break
+					}
+				}
+				if hit {
+					evHits = append(evHits, r)
+				}
+			}
+			if len(evHits) == 0 {
+				continue
+			}
+			if ts.LedgerRef != "" || ts.TextFingerprint != "" {
+				for _, r := range evHits {
+					if isExplicitRuleOrigin(r) {
+						continue
+					}
+					// A 1-to-1 sole ledger rule synced from a portrait_reject tombstone without a LedgerRef
+					// represents the same underlying guardrail rather than collateral damage.
+					if len(evHits) == 1 && ts.LedgerRef == "" && ts.MarkedBy == "portrait_reject" {
+						continue
+					}
+					collRules[r.ID] = true
+				}
+			} else if len(evHits) >= 2 {
+				sort.Slice(evHits, func(i, j int) bool { return evHits[i].ID < evHits[j].ID })
+				for _, r := range evHits[1:] {
+					if !isExplicitRuleOrigin(r) {
+						collRules[r.ID] = true
+					}
+				}
+			}
+		}
+		for id := range collRules {
+			out.CollateralRuleIDs = append(out.CollateralRuleIDs, id)
+		}
+		sort.Strings(out.CollateralRuleIDs)
+	}
+
+	// 2. Collateral portrait claims matched solely via shared EvidenceIDs.
+	if pt != nil {
+		out.CollateralClaimIDs = pt.ComputeCollateralClaimIDs(allTS)
+	}
+	out.CollateralCount = len(out.CollateralRuleIDs) + len(out.CollateralClaimIDs)
+	return out
 }

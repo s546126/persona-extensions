@@ -27,7 +27,6 @@ func unavailablePage(t *text, issue problem) *wire.View {
 	default:
 		return &wire.View{Title: "Steam", Sections: []wire.Section{{
 			Title: t.overview,
-			Icon:  wire.NavIconPlay,
 			Items: []wire.Component{emptyWithIcon(t.message(issue, false), wire.NavIconInfo), button(t.refresh, "refresh")},
 		}}}
 	}
@@ -196,7 +195,6 @@ func publicOverviewSection(t *text) wire.Section {
 	g := t.guide
 	return wire.Section{
 		Title:  t.overview,
-		Icon:   wire.NavIconPlay,
 		Footer: t.message(problemKeyRequired, false),
 		Items: []wire.Component{
 			{
@@ -234,6 +232,12 @@ func publicOverviewSection(t *text) wire.Section {
 				Key:    "public-open-settings",
 				Title:  g.openSettings,
 				Action: &wire.Action{ID: openSettingsAction},
+			},
+			{
+				Type:   wire.ComponentButton,
+				Key:    "public-storage",
+				Title:  t.storage.title,
+				Action: &wire.Action{ID: storageAction},
 			},
 			{
 				Type:   wire.ComponentButton,

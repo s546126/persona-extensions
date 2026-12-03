@@ -4,11 +4,11 @@
 
 This extension (id `onepassword`) connects Persona to your 1Password vaults, either those you grant to a 1Password [service account](https://developer.1password.com/docs/service-accounts/) or those of the account the [1Password CLI](https://developer.1password.com/docs/cli/) (`op`) is signed in to on one of your computers. The assistant gets three read-only tools: the vaults it can read, item search by title, tag or website, and one item's fields with each field's `op://` [secret reference](https://developer.1password.com/docs/cli/secret-reference-syntax/). No tool returns a secret value, and the query tools never change your vaults. Phone-approved storage is a separate manager-owned flow, described below. It is also Persona's secret provider for `op://` references: when one of Persona's settings holds a reference, or you approve handing one to an Agent run, Persona's manager asks this extension for the value.
 
-This page describes version 0.4.4. When the manifest shown in the install preview disagrees with this page, the manifest wins.
+This page describes version 0.4.7. When the manifest shown in the install preview disagrees with this page, the manifest wins.
 
 | Extension point | Contribution | Behavior |
 | --- | --- | --- |
-| `connectors` | `onepassword` (1Password) | Capabilities `status` and `tools`; no actions, no Inbox. No `agent_tools`: only the assistant gets the tools, not coding agents. |
+| `connectors` | `onepassword` (1Password) | Capabilities `status` and `tools`; no actions, no Inbox. Exposes read-only metadata tools (`onepassword_vaults`, `onepassword_search`, `onepassword_item`) via `agent_tools` to both the assistant and verified coding agents, never returning values and never triggering desktop approval prompts. |
 | `ui` | `connection` (连接, `extension_page`) | The connection page, a row in the extension's details. |
 | `secret_providers` | `vault` (1Password, scheme `op`) | Describes and resolves `op://` references for Persona's manager; see [Secret provider](#secret-provider). |
 
@@ -91,7 +91,7 @@ Persona's manager, and nothing else, calls the `secrets` methods (Persona's `doc
 
 | Method | What it does |
 | --- | --- |
-| `secrets.describe` | Names what a reference points at for people: the title is `item › field` (`item › section › field` when another field of the item has the same name, so the card you approve tells them apart) and the detail only the vault, at most 40 characters, which fits a card's line on a phone. The names come from the item as 1Password has it, scrubbed of its values as the tools' are; a reference written with IDs is looked up to its names. When the reference cannot be looked up (no token, not found, a name two vaults or fields share), the reference's own names are used. A reference 1Password's own parser refuses (a `%` escape, an unknown `?attribute=`) is answered `invalid`, so nothing names what `secrets.resolve` would refuse. Never a value. |
+| `secrets.describe` | Names what a reference points at for people: the title is `item › field` (`item › section › field` when another field of the item has the same name, so the card you approve tells them apart) and the detail only the vault, at most 40 characters, which fits a card's line on a phone. The names come from the item as 1Password has it, scrubbed of its values as the tools' are; a reference written with IDs is looked up to its names. When the reference cannot be looked up (no token, not found, a name two vaults or fields share), the reference's own names are used. A reference 1Password's own parser refuses (a `%` escape, an unknown `?attribute=`) is answered `invalid`, so nothing names what `secrets.resolve` would refuse. A reference it finds also answers the item's `websites` (scheme, host and path, as the tools list them) and the field's `kind`: `otp` for a one-time password, `concealed` for a concealed field, a credit card number or an SSH key, `text` for the rest. Persona fills a field in the browser only on a page of one of those websites and into a field that fits the kind (Persona's `docs/extensions/secret-providers.md`, "Filling a page in the browser"); a reference not found answers neither, and Persona fills nothing with it. Never a value. |
 | `secrets.resolve` | The value of one reference, through the service account (`Secrets().Resolve` in 1Password's SDK), or `op read` on the picked computer. |
 | `secrets.used` | An event Persona sends after each resolution it asked for (the reference, what it was for, when, and whether Settings, an Always rule or a device approved it). The last 20, ordered by when they happened, are kept in memory and listed on the connection page as **Used by Persona**; they are gone when the extension restarts. A key Persona reuses from its own short-lived memory is not reported again, and Persona keeps its own record. |
 
@@ -206,10 +206,9 @@ answers `locked` at once instead of showing a prompt nobody answers.
 - **Words** (`secrets.describe`) are always quiet: they never prompt. While `op` is not authorized and nothing about the
   item is kept here, the answer is `not_signed_in`, so Persona keeps no words made from the reference alone and shows
   the reference; Persona keeps the words it got, sealed, so this happens at most until the first authorized look.
-- **Vault tools** (`onepassword_vaults`, search, item): with something kept, however old and also after a Hub restart, they ask quietly and answer
-  what was kept at once when `op` is not authorized, instead of waiting for a prompt until the tool times out.
-- Only an ask with nothing to fall back on (a first reference resolved, a vault or item never listed, the connection
-  page's Check again) may have the user authorize `op`: once, when something new is connected or a secret is rotated.
+- **Vault tools** (`onepassword_vaults`, `onepassword_search`, `onepassword_item`): always quiet, even on a cold cache miss or right after a phone-approved write clears metadata. When `op` is not authorized, cached metadata answers if available; otherwise the tool fails fast with `locked` and never prompts the desktop app.
+- **Phone-approved writes** (`secrets.store`): both `describe` and `commit` check `op whoami` first inside the resident node. When 1Password is locked or CLI authorization has lapsed, they fail fast with `locked` without triggering an unattended desktop approval prompt or waiting for a timeout, and raw `op` stderr never leaves the write path.
+- Only an ask explicitly initiated for a fresh connection check (the connection page's **Check again**) or an uncached first secret value resolution (`secrets.resolve` without `quiet`) may ask the user to authorize `op`.
 
 The Mac setting is **1Password › Settings › Security › Auto-lock**, including **Lock after the device is idle for**;
 lock-on-sleep/screensaver/user-switch and administrator policies can also apply. These are distinct from CLI idle
